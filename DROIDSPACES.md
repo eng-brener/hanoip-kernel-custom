@@ -85,3 +85,55 @@ In the app: **Settings → Requirements → Check Requirements**.
   mode needs a sparse image (ext4) rootfs.
 - Root: Magisk works; KernelSU would need this same tree with
   `drivers/kernelsu` + manual VFS hooks (kprobes are broken on this 4.14).
+
+## Verified on device (2026-10-31)
+
+Built with clang 18.1.3 + LLD 18.1.3 (Ubuntu, aarch64 container), flashed into
+`boot_b` by repacking the Magisk-patched boot image with `magiskboot`.
+
+```
+Linux version 4.14.357-openela-Cybertron-v19.5-g2498c1966210
+(droidspaces@cybertron) #2 SMP PREEMPT ... clang 18.1.3
+```
+
+`droidspaces check` (v7.1.0) on the running kernel:
+
+```
+[MUST HAVE]   root, PID/mount/UTS/IPC namespaces, pivot_root, /proc, /sys,
+              seccomp ................................ all OK
+[RECOMMENDED] epoll, signalfd, PTY, devpts, loop, ext4, cgroup v2,
+              cgroup namespace, devtmpfs ............. all OK
+[OPTIONAL]    FUSE, TUN, overlayfs, netns, bridge, veth, macvlan,
+              IPv6 NAT, memory/swap/CPU/process limits,
+              user namespaces ........................ all OK
+```
+
+### /proc/config.gz is intentionally the stock config
+
+This tree builds `kernel/config_data.gz` from
+`arch/arm64/configs/stock/hanoip-stock_defconfig` (see `kernel/Makefile`), not
+from `.config`. So `/proc/config.gz` reports a `4.14.190` Motorola config where
+`PID_NS`, `SYSVIPC`, `DEVTMPFS` etc. look disabled, even though they are
+compiled in. Do not use it to verify this build; probe the running kernel
+(`droidspaces check`, `/proc/self/ns/`, `/proc/cgroups`, `dmesg | grep devtmpfs`).
+
+### Flash recipe (A/B, Magisk already installed)
+
+```bash
+adb push out/arch/arm64/boot/Image /sdcard/Download/Image-droidspaces
+adb shell 'su -c "cd /data/local/tmp && mkdir -p repack && cd repack && \
+  dd if=/dev/block/by-name/boot_b of=boot_current.img && \
+  /data/adb/magisk/magiskboot unpack boot_current.img && \
+  cp /sdcard/Download/Image-droidspaces kernel && \
+  /data/adb/magisk/magiskboot repack boot_current.img new-boot.img && \
+  dd if=new-boot.img of=/dev/block/by-name/boot_b && sync"'
+```
+
+Keep a copy of the previous boot image; `fastboot flash boot_b <backup>` is the
+way back. The repacked image must fit the 64 MiB `boot_b` partition — the
+current build leaves about 648 KiB of headroom.
+
+> Note: the localversion is pinned to `-Cybertron-v19.5-g2498c1966210` on
+> purpose. The prebuilt vendor modules (`fpc1020_mmi.ko`, `fpsensor_spi_tee.ko`)
+> carry that vermagic and refuse to load otherwise (`CONFIG_MODVERSIONS` and
+> `CONFIG_MODULE_SIG` are off, so vermagic is the only check).
