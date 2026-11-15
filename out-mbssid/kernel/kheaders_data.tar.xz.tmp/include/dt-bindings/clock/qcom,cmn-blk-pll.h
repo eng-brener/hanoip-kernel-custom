@@ -1,0 +1,8 @@
+
+
+#ifndef _DT_BINDINGS_CLK_QCOM_CMN_BLK_PLL_H
+#define _DT_BINDINGS_CLK_QCOM_CMN_BLK_PLL_H
+
+#define CMN_BLK_PLL	0
+
+#endif

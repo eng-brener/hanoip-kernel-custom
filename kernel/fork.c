@@ -1605,6 +1605,14 @@ const struct file_operations pidfd_fops = {
 #endif
 };
 
+struct pid *pidfd_pid(const struct file *file)
+{
+	if (file->f_op == &pidfd_fops)
+		return file->private_data;
+
+	return ERR_PTR(-EBADF);
+}
+
 static inline void rcu_copy_process(struct task_struct *p)
 {
 #ifdef CONFIG_PREEMPT_RCU
@@ -2525,6 +2533,15 @@ SYSCALL_DEFINE2(clone3, struct clone_args __user *, uargs, size_t, size)
 	err = copy_clone_args_from_user(&kargs, uargs, size);
 	if (err)
 		return err;
+
+	/*
+	 * This kernel has no CLONE_INTO_CGROUP support. Say so with
+	 * EOPNOTSUPP instead of EINVAL, which is what the flag check below
+	 * would produce: systemd and other callers fall back to clone() and
+	 * attach the child themselves only on "not supported" errors.
+	 */
+	if (kargs.flags & CLONE_INTO_CGROUP)
+		return -EOPNOTSUPP;
 
 	if (!clone3_args_valid(&kargs))
 		return -EINVAL;

@@ -1,0 +1,10 @@
+
+
+#ifndef _DT_BINDINGS_CLK_QCOM_CPU_SDM_H
+#define _DT_BINDINGS_CLK_QCOM_CPU_SDM_H
+
+#define APCS_CPU_PLL		0
+#define APCS_MUX_C1_CLK		1
+#define APCS_MUX_CCI_CLK	2
+
+#endif

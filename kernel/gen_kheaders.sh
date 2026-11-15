@@ -4,6 +4,7 @@
 # This script generates an archive consisting of kernel headers
 # for CONFIG_IKHEADERS.
 set -e
+SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-0}"
 sfile="$(readlink -f "$0")"
 outdir="$(pwd)"
 tarfile=$1
@@ -58,20 +59,25 @@ mkdir $cpio_dir
 pushd $srctree > /dev/null
 for f in $dir_list;
 	do find "$f" -name "*.h";
-done | cpio --quiet -pd $cpio_dir
+done | sort | cpio --quiet -pd $cpio_dir
 popd > /dev/null
 
 # The second CPIO can complain if files already exist which can
 # happen with out of tree builds. Just silence CPIO for now.
 for f in $dir_list;
 	do find "$f" -name "*.h";
-done | cpio --quiet -pd $cpio_dir >/dev/null 2>&1
+done | sort | cpio --quiet -pd $cpio_dir >/dev/null 2>&1
 
 # Remove comments except SDPX lines
 find $cpio_dir -type f -print0 |
 	xargs -0 -P8 -n1 perl -pi -e 'BEGIN {undef $/;}; s/\/\*((?!SPDX).)*?\*\///smg;'
 
-tar -Jcf $tarfile -C $cpio_dir/ . > /dev/null
+# perl -pi rewrites every file and gives it the build-time mtime. Reset all
+# timestamps and tar metadata so the archive is reproducible.
+find "$cpio_dir" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+tar --sort=name --format=gnu --mtime="@$SOURCE_DATE_EPOCH" \
+	--owner=0 --group=0 --numeric-owner --no-acls --no-xattrs --no-selinux \
+	-Jcf $tarfile -C $cpio_dir/ . > /dev/null
 
 echo "$src_files_md5" >  kernel/kheaders.md5
 echo "$obj_files_md5" >> kernel/kheaders.md5
