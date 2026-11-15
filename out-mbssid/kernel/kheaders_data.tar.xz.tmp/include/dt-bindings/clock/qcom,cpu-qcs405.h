@@ -1,9 +1,0 @@
-
-
-#ifndef _DT_BINDINGS_CLK_QCOM_CPU_QCS405_H
-#define _DT_BINDINGS_CLK_QCOM_CPU_QCS405_H
-
-#define APCS_CPU_PLL		0
-#define APCS_MUX_CLK		1
-
-#endif
