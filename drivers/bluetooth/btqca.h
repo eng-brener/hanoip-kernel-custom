@@ -26,6 +26,10 @@
 #define EDL_NVM_ACCESS_SET_REQ_CMD	(0x01)
 #define MAX_SIZE_PER_TLV_SEGMENT	(243)
 
+/* Qualcomm Apache (QCA6390/WCN3990 family) */
+#define APACHE_SOC_ID			(0x40020140)
+/* #define SUPPORT_BT_QCA_SIBS */
+
 #define EDL_CMD_REQ_RES_EVT		(0x00)
 #define EDL_PATCH_VER_RES_EVT		(0x19)
 #define EDL_APP_VER_RES_EVT		(0x02)

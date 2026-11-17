@@ -51,6 +51,19 @@
 #define IBS_TX_IDLE_TIMEOUT_MS		2000
 #define BAUDRATE_SETTLE_TIMEOUT_MS	100
 
+/* QCA Apache (QCA6390/WCN3990 family) needs the vendor 3.2 Mbps rate
+ * (0x11), not the 3.0 Mbps rate used by ROME/HST/GNA.
+ */
+static int qca_apache;
+module_param(qca_apache, int, 0644);
+MODULE_PARM_DESC(qca_apache,
+	"Enable QCA Apache power-on pulses and 3.2 Mbps initialization");
+
+#define QCA_APACHE_TIOCPMGET	0x544D
+#define QCA_APACHE_TIOCPMPUT	0x544E
+#define QCA_APACHE_POWER_OFF	0xC0
+#define QCA_APACHE_POWER_ON	0xFC
+
 /* HCI_IBS transmit side sleep protocol states */
 enum tx_ibs_states {
 	HCI_IBS_TX_ASLEEP,
@@ -939,6 +952,52 @@ int qca_enqueue_and_send(struct hci_dev *hdev, struct sk_buff *skb)
 	return 0;
 }
 
+static int qca_apache_power_on(struct hci_uart *hu)
+{
+	struct qca_data *qca = hu->priv;
+	struct sk_buff *skb;
+	int ret = 0;
+
+	if (!qca)
+		return -EINVAL;
+
+	BT_INFO("QCA Apache: power-on pulses");
+
+	/* Keep the msm GENI UART clock voted on while the chip boots. */
+	if (hu->tty && hu->tty->ops->ioctl)
+		hu->tty->ops->ioctl(hu->tty, QCA_APACHE_TIOCPMGET, 0x1b);
+
+	hci_uart_set_flow_control(hu, true);
+	hci_uart_set_baudrate(hu, 2400);
+
+	skb = bt_skb_alloc(1, GFP_KERNEL);
+	if (!skb) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	skb_put_u8(skb, QCA_APACHE_POWER_OFF);
+	skb_queue_tail(&qca->txq, skb);
+	hci_uart_tx_wakeup(hu);
+	msleep(20);
+
+	hci_uart_set_baudrate(hu, 115200);
+
+	skb = bt_skb_alloc(1, GFP_KERNEL);
+	if (!skb) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	skb_put_u8(skb, QCA_APACHE_POWER_ON);
+	skb_queue_tail(&qca->txq, skb);
+	hci_uart_tx_wakeup(hu);
+	msleep(20);
+
+	hci_uart_set_flow_control(hu, false);
+	msleep(100);
+out:
+	return ret;
+}
+
 static int qca_setup(struct hci_uart *hu)
 {
 	struct hci_dev *hdev = hu->hdev;
@@ -950,6 +1009,15 @@ static int qca_setup(struct hci_uart *hu)
 
 	/* Patch downloading has to be done without IBS mode */
 	clear_bit(STATE_IN_BAND_SLEEP_ENABLED, &qca->flags);
+
+	if (qca_apache) {
+		ret = qca_apache_power_on(hu);
+		if (ret) {
+			BT_ERR("%s: Apache power-on failed (%d)",
+			       hdev->name, ret);
+			return ret;
+		}
+	}
 
 	/* Setup initial baudrate */
 	speed = 0;
@@ -967,6 +1035,9 @@ static int qca_setup(struct hci_uart *hu)
 		speed = hu->oper_speed;
 	else if (hu->proto->oper_speed)
 		speed = hu->proto->oper_speed;
+
+	if (qca_apache)
+		speed = 3200000;
 
 	if (speed) {
 		qca_baudrate = qca_get_baudrate_value(speed);

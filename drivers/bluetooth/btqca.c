@@ -19,6 +19,7 @@
  */
 #include <linux/module.h>
 #include <linux/firmware.h>
+#include <linux/slab.h>
 
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
@@ -30,8 +31,8 @@
 
 #define VERSION "0.1"
 
-#define MAX_PATCH_FILE_SIZE (200*1024)
-#define MAX_NVM_FILE_SIZE   (10*1024)
+#define MAX_PATCH_FILE_SIZE (600*1024)
+#define MAX_NVM_FILE_SIZE   (32*1024)
 
 #define QCA_BT_ADDR_FORMAT	"%04x:%02x:%06x"
 
@@ -133,7 +134,7 @@ static int qca_reset(struct hci_dev *hdev)
 	return 0;
 }
 
-static void qca_tlv_check_data(struct rome_config *config,
+static int qca_tlv_check_data(struct rome_config *config,
 				const struct firmware *fw)
 {
 	const u8 *data;
@@ -143,6 +144,10 @@ static void qca_tlv_check_data(struct rome_config *config,
 	struct tlv_type_hdr *tlv;
 	struct tlv_type_patch *tlv_patch;
 	struct tlv_type_nvm *tlv_nvm;
+	bool apache = ((qca_bt_version >> 32) == APACHE_SOC_ID);
+
+	if (fw->size < sizeof(*tlv))
+		return -EINVAL;
 
 	tlv = (struct tlv_type_hdr *)fw->data;
 
@@ -154,6 +159,11 @@ static void qca_tlv_check_data(struct rome_config *config,
 
 	switch (config->type) {
 	case TLV_TYPE_PATCH:
+		if ((type_len & 0xff) != TLV_TYPE_PATCH ||
+		    length < sizeof(*tlv_patch) ||
+		    length > fw->size - sizeof(*tlv))
+			return -EINVAL;
+
 		tlv_patch = (struct tlv_type_patch *)tlv->data;
 		BT_DBG("Total Length\t\t : %d bytes",
 		       le32_to_cpu(tlv_patch->total_size));
@@ -178,23 +188,52 @@ static void qca_tlv_check_data(struct rome_config *config,
 		break;
 
 	case TLV_TYPE_NVM:
+		/*
+		 * Apache ships a type-4 container holding Bluetooth (type 2)
+		 * and FM (type 3) blocks. Only edit the Bluetooth tags; keep
+		 * the enclosing headers and FM data intact for download.
+		 */
+		if (length > fw->size - sizeof(*tlv))
+			return -EINVAL;
+		if ((type_len & 0xff) == 4) {
+			u32 container_length = length;
+
+			if (container_length < sizeof(*tlv))
+				return -EINVAL;
+			tlv = (struct tlv_type_hdr *)tlv->data;
+			type_len = le32_to_cpu(tlv->type_len);
+			length = type_len >> 8;
+			if (length > container_length - sizeof(*tlv))
+				return -EINVAL;
+		}
+		if ((type_len & 0xff) != TLV_TYPE_NVM)
+			return -EINVAL;
+
 		idx = 0;
 		data = tlv->data;
 		while (idx < length) {
+			if (length - idx < sizeof(*tlv_nvm))
+				return -EINVAL;
 			tlv_nvm = (struct tlv_type_nvm *)(data + idx);
 
 			tag_id = le16_to_cpu(tlv_nvm->tag_id);
 			tag_len = le16_to_cpu(tlv_nvm->tag_len);
+			if (tag_len > length - idx - sizeof(*tlv_nvm))
+				return -EINVAL;
 
 			/* Update NVM tags as needed */
 			switch (tag_id) {
 			case EDL_TAG_ID_BD_ADDRESS:
+				if (tag_len != sizeof(bdaddr_t))
+					return -EINVAL;
 				if (bacmp(&qca_bdaddr, BDADDR_NONE) != 0)
 					memcpy(tlv_nvm->data, &qca_bdaddr, 6);
 				break;
 
 			case EDL_TAG_ID_HCI:
-				if (qca_bt_version == ROME_VER_3_2) {
+				if (tag_len < 3)
+					return -EINVAL;
+				if (qca_bt_version == ROME_VER_3_2 || apache) {
 				/* enable/disable software inband sleep */
 #ifdef SUPPORT_BT_QCA_SIBS
 					tlv_nvm->data[0] |= 0x80;
@@ -211,6 +250,11 @@ static void qca_tlv_check_data(struct rome_config *config,
 				break;
 
 			case EDL_TAG_ID_DEEP_SLEEP:
+				if (tag_len < 1 ||
+				    ((qca_bt_version == HST_VER_2_0 ||
+				      qca_bt_version == GNA_VER_2_0) &&
+				     tag_len < 2))
+					return -EINVAL;
 			/* Sleep enable mask
 			 * enabling/disabling deep sleep feature on controller.
 			 */
@@ -230,14 +274,16 @@ static void qca_tlv_check_data(struct rome_config *config,
 				break;
 			}
 
-			idx += (sizeof(u16) + sizeof(u16) + 8 + tag_len);
+			idx += sizeof(*tlv_nvm) + tag_len;
 		}
 		break;
 
 	default:
 		BT_ERR("Unknown TLV type %d", config->type);
-		break;
+		return -EINVAL;
 	}
+
+	return 0;
 }
 
 static int qca_tlv_send_segment_optimised(struct hci_dev *hdev,
@@ -503,6 +549,8 @@ static int qca_download_firmware(struct hci_dev *hdev,
 				  struct rome_config *config)
 {
 	const struct firmware *fw;
+	struct firmware fwlocal;
+	u8 *fwdata = NULL;
 	u32 type_len, length;
 	struct tlv_type_hdr *tlv;
 	int ret;
@@ -551,11 +599,30 @@ static int qca_download_firmware(struct hci_dev *hdev,
 		goto exit;
 	}
 
-	qca_tlv_check_data(config, fw);
-	if (qca_bt_version == ROME_VER_3_2)
-		ret = rome_tlv_download_request(hdev, fw, config);
+	/*
+	 * qca_tlv_check_data() patches the BD address inside the firmware
+	 * image. Built-in firmware (CONFIG_EXTRA_FIRMWARE) lives in
+	 * read-only memory, so work on a writable copy instead of faulting.
+	 */
+	fwdata = kmemdup(fw->data, fw->size, GFP_KERNEL);
+	if (!fwdata) {
+		ret = -ENOMEM;
+		goto exit;
+	}
+	memcpy(&fwlocal, fw, sizeof(fwlocal));
+	fwlocal.data = fwdata;
+
+	ret = qca_tlv_check_data(config, &fwlocal);
+	if (ret) {
+		BT_ERR("%s: Invalid QCA TLV data in %s (%d)",
+		       hdev->name, config->fwname, ret);
+		goto exit;
+	}
+	if (qca_bt_version == ROME_VER_3_2 ||
+	    ((qca_bt_version >> 32) == APACHE_SOC_ID))
+		ret = rome_tlv_download_request(hdev, &fwlocal, config);
 	else if (qca_bt_version == HST_VER_2_0 || qca_bt_version == GNA_VER_2_0)
-		ret = hst_tlv_download_request(hdev, fw, config);
+		ret = hst_tlv_download_request(hdev, &fwlocal, config);
 
 	if (ret)
 		BT_ERR("Failed to download FW: error = (%d)", ret);
@@ -564,6 +631,7 @@ static int qca_download_firmware(struct hci_dev *hdev,
 			(config->type == TLV_TYPE_PATCH) ? "Patch" : "NVM");
 
 exit:
+	kfree(fwdata);
 	release_firmware(fw);
 	return ret;
 }
@@ -636,6 +704,7 @@ int qca_uart_setup_rome(struct hci_dev *hdev, uint8_t baudrate,
 {
 	struct rome_config config;
 	u64 qca_ver = 0;
+	bool apache;
 	int err;
 
 	BT_DBG("%s: QCA setup on UART", hdev->name);
@@ -657,8 +726,10 @@ int qca_uart_setup_rome(struct hci_dev *hdev, uint8_t baudrate,
 		return err;
 	}
 
+	apache = ((qca_ver >> 32) == APACHE_SOC_ID);
+
 	if (!(qca_ver == ROME_VER_3_2 || qca_ver == HST_VER_2_0 ||
-			qca_ver == GNA_VER_2_0)) {
+			qca_ver == GNA_VER_2_0 || apache)) {
 		BT_ERR("%s: Not supported chip version 0x%x",
 						hdev->name, qca_ver);
 		return -EUNATCH;
@@ -667,7 +738,10 @@ int qca_uart_setup_rome(struct hci_dev *hdev, uint8_t baudrate,
 	qca_bt_version = qca_ver;
 	/* Download rampatch file */
 	config.type = TLV_TYPE_PATCH;
-	if (qca_ver == ROME_VER_3_2)
+	if (apache)
+		snprintf(config.fwname, sizeof(config.fwname),
+					"apbtfw11.tlv");
+	else if (qca_ver == ROME_VER_3_2)
 		snprintf(config.fwname, sizeof(config.fwname),
 					"image/btfw32.tlv");
 	else if (qca_ver == HST_VER_2_0)
@@ -688,7 +762,10 @@ int qca_uart_setup_rome(struct hci_dev *hdev, uint8_t baudrate,
 
 	/* Download NVM configuration */
 	config.type = TLV_TYPE_NVM;
-	if (qca_ver == ROME_VER_3_2)
+	if (apache)
+		snprintf(config.fwname, sizeof(config.fwname),
+					"apnv11.bin");
+	else if (qca_ver == ROME_VER_3_2)
 		snprintf(config.fwname, sizeof(config.fwname),
 					"image/btnv32.bin");
 	else if (qca_ver == HST_VER_2_0)
