@@ -133,6 +133,4 @@ Android.bp
 /out/
 /build/
 
-# KernelSU
-/KernelSU/
 /drivers/kernelsu
