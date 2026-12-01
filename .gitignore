@@ -134,3 +134,7 @@ Android.bp
 /build/
 
 /drivers/kernelsu
+
+# Firmware blobs do hanoip (CONFIG_EXTRA_FIRMWARE) versionados neste fork
+!firmware/**/*.bin
+!firmware/**/*.fw

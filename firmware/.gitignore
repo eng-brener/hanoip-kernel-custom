@@ -1,6 +1,6 @@
+# Firmware blobs do hanoip (CONFIG_EXTRA_FIRMWARE) versionados neste fork
+# para que um clone limpo compile sem passos extras.
 *.gen.S
-*.fw
-*.bin
 *.csp
 *.dsp
 ihex2fw
