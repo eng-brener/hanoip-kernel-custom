@@ -1352,7 +1352,8 @@ CONFIG_RFKILL_LEDS=y
 # CONFIG_NET_9P is not set
 # CONFIG_CAIF is not set
 # CONFIG_CEPH_LIB is not set
-# CONFIG_NFC is not set
+CONFIG_NFC=y
+CONFIG_NFC_PN533_USB=y
 CONFIG_NFC_NQ=y
 # CONFIG_NTAG_NQ is not set
 # CONFIG_NFC_MAX32560 is not set
@@ -1382,7 +1383,7 @@ CONFIG_STANDALONE=y
 CONFIG_PREVENT_FIRMWARE_BUILD=y
 CONFIG_FW_LOADER=y
 CONFIG_FIRMWARE_IN_KERNEL=y
-CONFIG_EXTRA_FIRMWARE="ath9k_htc/htc_9271-1.4.0.fw ath9k_htc/htc_7010-1.4.0.fw rt2870.bin mt7601u.bin carl9170-1.fw rtlwifi/rtl8192cufw.bin rtlwifi/rtl8192cufw_A.bin rtlwifi/rtl8192cufw_B.bin rtlwifi/rtl8192cufw_TMSC.bin rtlwifi/rtl8192eu_nic.bin rtlwifi/rtl8723aufw_A.bin rtlwifi/rtl8723aufw_B.bin rtlwifi/rtl8723aufw_B_NoBT.bin rtlwifi/rtl8723bu_nic.bin rtw88/rtw8822b_fw.bin rtw88/rtw8822c_fw.bin rtw88/rtw8822c_wow_fw.bin rtw88/rtw8723d_fw.bin rtw88/rtw8821c_fw.bin rtl_bt/rtl8761b_fw.bin rtl_bt/rtl8761b_config.bin rtlwifi/rtl8188eufw.bin mediatek/mt7610e.bin mediatek/mt7610u.bin mt7662.bin mt7662_rom_patch.bin"
+CONFIG_EXTRA_FIRMWARE="ath9k_htc/htc_9271-1.4.0.fw ath9k_htc/htc_7010-1.4.0.fw rt2870.bin mt7601u.bin carl9170-1.fw rtlwifi/rtl8192cufw.bin rtlwifi/rtl8192cufw_A.bin rtlwifi/rtl8192cufw_B.bin rtlwifi/rtl8192cufw_TMSC.bin rtlwifi/rtl8192eu_nic.bin rtlwifi/rtl8723aufw_A.bin rtlwifi/rtl8723aufw_B.bin rtlwifi/rtl8723aufw_B_NoBT.bin rtlwifi/rtl8723bu_nic.bin rtw88/rtw8822b_fw.bin rtw88/rtw8822c_fw.bin rtw88/rtw8822c_wow_fw.bin rtw88/rtw8723d_fw.bin rtw88/rtw8821c_fw.bin rtl_bt/rtl8761b_fw.bin rtl_bt/rtl8761b_config.bin rtl_bt/rtl8761bu_fw.bin rtl_bt/rtl8761bu_config.bin rtlwifi/rtl8188eufw.bin mediatek/mt7610e.bin mediatek/mt7610u.bin mt7662.bin mt7662_rom_patch.bin"
 CONFIG_FW_LOADER_USER_HELPER=y
 CONFIG_FW_LOADER_USER_HELPER_FALLBACK=y
 # CONFIG_FW_CACHE is not set
