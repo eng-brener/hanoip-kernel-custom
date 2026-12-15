@@ -1654,30 +1654,102 @@ struct ncm_setup_desc {
 };
 
 static struct ncm_setup_desc *_ncm_setup_desc;
+static DEFINE_MUTEX(ncm_setup_desc_lock);
+static DEFINE_SPINLOCK(ncm_setup_desc_spinlock);
+static unsigned int ncm_setup_desc_users;
 
 #define MIRROR_LINK_STRING_LENGTH_MAX 32
 static void ncm_setup_work(struct work_struct *data)
 {
+	struct ncm_setup_desc *desc =
+		container_of(data, struct ncm_setup_desc, work);
 	char mirror_link_string[MIRROR_LINK_STRING_LENGTH_MAX];
 	char *envp[2] = { mirror_link_string, NULL };
 
 	snprintf(mirror_link_string, MIRROR_LINK_STRING_LENGTH_MAX,
 		"MirrorLink=V%d.%d",
-		_ncm_setup_desc->major, _ncm_setup_desc->minor);
-	kobject_uevent_env(&_ncm_setup_desc->device->kobj, KOBJ_CHANGE, envp);
+		READ_ONCE(desc->major), READ_ONCE(desc->minor));
+	kobject_uevent_env(&desc->device->kobj, KOBJ_CHANGE, envp);
+}
+
+static int ncm_setup_desc_get(void)
+{
+	struct ncm_setup_desc *desc;
+	unsigned long flags;
+	int ret = 0;
+
+	mutex_lock(&ncm_setup_desc_lock);
+	spin_lock_irqsave(&ncm_setup_desc_spinlock, flags);
+	desc = _ncm_setup_desc;
+	spin_unlock_irqrestore(&ncm_setup_desc_spinlock, flags);
+	if (!desc) {
+		desc = kzalloc(sizeof(*desc), GFP_KERNEL);
+		if (!desc) {
+			ret = -ENOMEM;
+			goto out;
+		}
+
+		INIT_WORK(&desc->work, ncm_setup_work);
+		desc->device = create_function_device("f_ncm");
+		if (IS_ERR(desc->device)) {
+			ret = PTR_ERR(desc->device);
+			kfree(desc);
+			goto out;
+		}
+
+		spin_lock_irqsave(&ncm_setup_desc_spinlock, flags);
+		_ncm_setup_desc = desc;
+		spin_unlock_irqrestore(&ncm_setup_desc_spinlock, flags);
+	}
+	ncm_setup_desc_users++;
+out:
+	mutex_unlock(&ncm_setup_desc_lock);
+	return ret;
+}
+
+static void ncm_setup_desc_put(void)
+{
+	struct ncm_setup_desc *desc;
+	unsigned long flags;
+
+	mutex_lock(&ncm_setup_desc_lock);
+	if (WARN_ON(!ncm_setup_desc_users)) {
+		mutex_unlock(&ncm_setup_desc_lock);
+		return;
+	}
+
+	if (--ncm_setup_desc_users) {
+		mutex_unlock(&ncm_setup_desc_lock);
+		return;
+	}
+
+	spin_lock_irqsave(&ncm_setup_desc_spinlock, flags);
+	desc = _ncm_setup_desc;
+	_ncm_setup_desc = NULL;
+	spin_unlock_irqrestore(&ncm_setup_desc_spinlock, flags);
+	cancel_work_sync(&desc->work);
+	device_destroy(desc->device->class, desc->device->devt);
+	kfree(desc);
+	mutex_unlock(&ncm_setup_desc_lock);
 }
 
 int ncm_ctrlrequest(struct usb_composite_dev *cdev,
 			const struct usb_ctrlrequest *ctrl)
 {
 	int value = -EOPNOTSUPP;
+	struct ncm_setup_desc *desc;
+	unsigned long flags;
 
-	if (ctrl->bRequestType == 0x40 && ctrl->bRequest == 0xF0
-			&& _ncm_setup_desc) {
-		_ncm_setup_desc->minor = (uint8_t)(ctrl->wValue >> 8);
-		_ncm_setup_desc->major = (uint8_t)(ctrl->wValue & 0xFF);
-		schedule_work(&_ncm_setup_desc->work);
-		value = 0;
+	if (ctrl->bRequestType == 0x40 && ctrl->bRequest == 0xF0) {
+		spin_lock_irqsave(&ncm_setup_desc_spinlock, flags);
+		desc = _ncm_setup_desc;
+		if (desc) {
+			WRITE_ONCE(desc->minor, (uint8_t)(ctrl->wValue >> 8));
+			WRITE_ONCE(desc->major, (uint8_t)(ctrl->wValue & 0xFF));
+			schedule_work(&desc->work);
+			value = 0;
+		}
+		spin_unlock_irqrestore(&ncm_setup_desc_spinlock, flags);
 	}
 
 	return value;
@@ -1688,15 +1760,11 @@ static void ncm_free_inst(struct usb_function_instance *f)
 {
 	struct f_ncm_opts *opts;
 
-#ifdef CONFIG_USB_CONFIGFS_UEVENT
-	/* release _ncm_setup_desc related resource */
-	device_destroy(_ncm_setup_desc->device->class,
-		_ncm_setup_desc->device->devt);
-	cancel_work(&_ncm_setup_desc->work);
-	kfree(_ncm_setup_desc);
-#endif
-
 	opts = container_of(f, struct f_ncm_opts, func_inst);
+#ifdef CONFIG_USB_CONFIGFS_UEVENT
+	if (opts->ncm_setup_desc_ref)
+		ncm_setup_desc_put();
+#endif
 	if (opts->bound)
 		gether_cleanup(netdev_priv(opts->net));
 	else
@@ -1711,6 +1779,7 @@ static struct usb_function_instance *ncm_alloc_inst(void)
 	struct usb_os_desc *descs[1];
 	char *names[1];
 	struct config_group *ncm_interf_group;
+	int ret;
 
 	opts = kzalloc(sizeof(*opts), GFP_KERNEL);
 	if (!opts)
@@ -1741,11 +1810,12 @@ static struct usb_function_instance *ncm_alloc_inst(void)
 	opts->ncm_interf_group = ncm_interf_group;
 
 #ifdef CONFIG_USB_CONFIGFS_UEVENT
-	_ncm_setup_desc = kzalloc(sizeof(*_ncm_setup_desc), GFP_KERNEL);
-	if (!_ncm_setup_desc)
-		return ERR_PTR(-ENOMEM);
-	INIT_WORK(&_ncm_setup_desc->work, ncm_setup_work);
-	_ncm_setup_desc->device = create_function_device("f_ncm");
+	ret = ncm_setup_desc_get();
+	if (ret) {
+		ncm_free_inst(&opts->func_inst);
+		return ERR_PTR(ret);
+	}
+	opts->ncm_setup_desc_ref = true;
 #endif
 
 	return &opts->func_inst;

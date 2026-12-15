@@ -89,6 +89,8 @@ patches-*
 # quilt's files
 patches
 series
+!/patches/
+!/patches/susfs.patch
 
 # cscope files
 cscope.*

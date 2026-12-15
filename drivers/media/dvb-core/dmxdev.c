@@ -4513,6 +4513,9 @@ static unsigned int dvb_demux_poll(struct file *file, poll_table *wait)
 
 	poll_wait(file, &dmxdevfilter->buffer.queue, wait);
 
+	if (dmxdevfilter->dev->exit)
+		return POLLERR;
+
 	if (dmxdevfilter->state != DMXDEV_STATE_GO &&
 	    dmxdevfilter->state != DMXDEV_STATE_DONE &&
 	    dmxdevfilter->state != DMXDEV_STATE_TIMEDOUT)
@@ -4710,9 +4713,17 @@ static unsigned int dvb_dvr_poll(struct file *file, poll_table *wait)
 	struct dmxdev *dmxdev = dvbdev->priv;
 	unsigned int mask = 0;
 
-	if ((file->f_flags & O_ACCMODE) == O_RDONLY) {
-		poll_wait(file, &dmxdev->dvr_buffer.queue, wait);
+	dprintk("%s\n", __func__);
 
+	if ((file->f_flags & O_ACCMODE) == O_RDONLY)
+		poll_wait(file, &dmxdev->dvr_buffer.queue, wait);
+	else
+		poll_wait(file, &dmxdev->dvr_input_buffer.queue, wait);
+
+	if (dmxdev->exit)
+		return POLLERR;
+
+	if ((file->f_flags & O_ACCMODE) == O_RDONLY) {
 		if (dmxdev->dvr_buffer.error) {
 			mask |= (POLLIN | POLLRDNORM | POLLERR);
 			if (dmxdev->dvr_buffer.error == -EOVERFLOW)
@@ -4726,7 +4737,6 @@ static unsigned int dvb_dvr_poll(struct file *file, poll_table *wait)
 			dmxdev->dvr_output_events.event_mask.wakeup_threshold)
 			mask |= POLLPRI;
 	} else {
-		poll_wait(file, &dmxdev->dvr_input_buffer.queue, wait);
 		if (dmxdev->dvr_input_buffer.error)
 			mask |= (POLLOUT | POLLRDNORM | POLLPRI | POLLERR);
 

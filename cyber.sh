@@ -57,7 +57,28 @@ TARGET_DEVICES=()
 CLEAN_BUILD=0
 MENUCONFIG=0
 UPDATE_TC=0
-ENABLE_KSU=${ENABLE_KSU:-0}
+
+normalize_bool() {
+    case "${1,,}" in
+        1|true|yes|y|on) echo 1 ;;
+        0|false|no|n|off|"") echo 0 ;;
+        *)
+            echo -e "${YELLOW}[WARN]: Unrecognized boolean value '$1', treating as 0.${NC}" >&2
+            echo 0
+            ;;
+    esac
+}
+
+KSU_EXPLICIT=0
+if [ -n "${ENABLE_KSU+x}" ]; then
+    ENABLE_KSU="$(normalize_bool "${ENABLE_KSU}")"
+    KSU_EXPLICIT=1
+elif [ -n "${KSU+x}" ]; then
+    ENABLE_KSU="$(normalize_bool "${KSU}")"
+    KSU_EXPLICIT=1
+else
+    ENABLE_KSU=0
+fi
 
 # Parse Command-Line Arguments
 show_help() {
@@ -72,10 +93,14 @@ show_help() {
     echo -e "${BOLD}Options:${NC}"
     echo "  -d, --device <dev>      Target device(s) (comma-separated or repeated)"
     echo "  -c, --clean             Clean out directory before building"
-    echo "  -k, --ksu               Build kernel with KernelSU (manipvlator/KernelSU)"
+    echo "  -k, --ksu               Build kernel with KernelSU + SusFS (manipvlator/KernelSU)"
+    echo "      --no-ksu            Build standard kernel without KernelSU (overrides branch/env)"
     echo "  -m, --menuconfig        Launch kernel menuconfig interface (single-device only)"
     echo "  -u, --update-toolchain  Update Neutron-Clang toolchain via antman"
     echo "  -h, --help              Show this help message"
+    echo ""
+    echo -e "${BOLD}Environment:${NC}"
+    echo "  ENABLE_KSU=1|0          Enable/disable KernelSU + SusFS (also KSU=1|0)"
     echo ""
     echo -e "${BOLD}Examples:${NC}"
     echo "  $0 liber"
@@ -128,6 +153,12 @@ while [[ $# -gt 0 ]]; do
             ;;
         -k|--ksu)
             ENABLE_KSU=1
+            KSU_EXPLICIT=1
+            shift
+            ;;
+        --no-ksu)
+            ENABLE_KSU=0
+            KSU_EXPLICIT=1
             shift
             ;;
         -m|--menuconfig)
@@ -179,12 +210,12 @@ if [ -z "${DETECTED_BRANCH}" ] && [ -d "${KERNEL_ROOT}/.git" ]; then
     DETECTED_BRANCH="$(git -C "${KERNEL_ROOT}" rev-parse --abbrev-ref HEAD 2>/dev/null || true)"
 fi
 
-# Automatically enable KernelSU if branch name ends with 'ksu' (case-insensitive)
-if [[ "${DETECTED_BRANCH,,}" == *ksu ]] || [ "${KSU:-0}" -eq 1 ]; then
+# Automatically enable KernelSU only when not explicitly overridden
+if [ "${KSU_EXPLICIT}" -eq 0 ] && [[ "${DETECTED_BRANCH,,}" == *ksu ]]; then
     ENABLE_KSU=1
 fi
 
-# Derive kernel version tag from branch name (e.g. v19, v20, v21)
+# Derive kernel version tag from branch name if it looks like v*, else from defconfig / git tag
 CLEAN_VER="${DETECTED_BRANCH}"
 if [[ "${CLEAN_VER,,}" == *-ksu ]]; then
     CLEAN_VER="${CLEAN_VER%-*}"
@@ -194,9 +225,24 @@ elif [[ "${CLEAN_VER,,}" == *ksu ]] && [ "${#CLEAN_VER}" -gt 3 ]; then
     CLEAN_VER="${CLEAN_VER%[kK][sS][uU]}"
 fi
 
-# Fallback to v20.5 if branch is detached or empty
-if [ -z "${CLEAN_VER}" ] || [ "${CLEAN_VER}" = "HEAD" ]; then
-    CLEAN_VER="v20.5"
+if [[ "${CLEAN_VER}" != v* ]]; then
+    FIRST_DEFCONFIG="${KERNEL_ROOT}/arch/arm64/configs/vendor/${TARGET_DEVICES[0]}_defconfig"
+    DEFCONFIG_VER=""
+    if [ -f "${FIRST_DEFCONFIG}" ]; then
+        DEFCONFIG_VER="$(grep -E '^CONFIG_LOCALVERSION=' "${FIRST_DEFCONFIG}" | head -n1 | grep -oE 'v[0-9]+(\.[0-9]+)*' | head -n1 || true)"
+    fi
+    if [ -n "${DEFCONFIG_VER}" ]; then
+        CLEAN_VER="${DEFCONFIG_VER}"
+    elif [ -d "${KERNEL_ROOT}/.git" ]; then
+        TAG_VER="$(git -C "${KERNEL_ROOT}" describe --tags --abbrev=0 2>/dev/null || true)"
+        if [[ "${TAG_VER}" == v* ]]; then
+            CLEAN_VER="${TAG_VER}"
+        else
+            CLEAN_VER="v20.5"
+        fi
+    else
+        CLEAN_VER="v20.5"
+    fi
 fi
 
 PARENT_DIR="$(cd "${KERNEL_ROOT}/.." && pwd)"
@@ -358,17 +404,40 @@ if [ "${CLEAN_BUILD}" -eq 1 ]; then
     rm -rf "${OUT_DIR}"/*
 fi
 
-# Setup KernelSU if enabled
+# Setup or unwire KernelSU + SusFS
 if [ "${ENABLE_KSU}" -eq 1 ]; then
-    echo -e "${CYAN}${BOLD}[INFO]: Setting up KernelSU (manipvlator/KernelSU)...${NC}"
-    if [ ! -d "${KERNEL_ROOT}/KernelSU" ]; then
+    echo -e "${CYAN}${BOLD}[INFO]: Setting up KernelSU (manipvlator/KernelSU) + SusFS...${NC}"
+    if [ -d "${KERNEL_ROOT}/KernelSU/.git" ]; then
+        echo -e "${BLUE}[INFO]: Updating KernelSU to latest manipvlator/KernelSU main...${NC}"
+        git -C "${KERNEL_ROOT}/KernelSU" fetch --depth=1 https://github.com/manipvlator/KernelSU.git main
+        git -C "${KERNEL_ROOT}/KernelSU" checkout -B main FETCH_HEAD
+    else
         echo -e "${YELLOW}[INFO]: Cloning KernelSU from https://github.com/manipvlator/KernelSU.git...${NC}"
+        rm -rf "${KERNEL_ROOT}/KernelSU"
         git clone --depth=1 https://github.com/manipvlator/KernelSU.git "${KERNEL_ROOT}/KernelSU"
     fi
 
-    if [ ! -L "${KERNEL_ROOT}/drivers/kernelsu" ] && [ ! -d "${KERNEL_ROOT}/drivers/kernelsu" ]; then
-        echo -e "${BLUE}[INFO]: Creating symlink drivers/kernelsu -> ../KernelSU/kernel...${NC}"
-        ln -sf ../KernelSU/kernel "${KERNEL_ROOT}/drivers/kernelsu"
+    # Apply SusFS kernel patch idempotently
+    SUSFS_PATCH="${KERNEL_ROOT}/patches/susfs.patch"
+    if [ -f "${KERNEL_ROOT}/fs/susfs.c" ] && grep -q "CMD_SUSFS_SET_SUS_PATH_UID_FILTER" "${KERNEL_ROOT}/include/linux/susfs_def.h" 2>/dev/null; then
+        echo -e "${BLUE}[INFO]: SusFS kernel patches already applied.${NC}"
+    elif [ -f "${SUSFS_PATCH}" ]; then
+        echo -e "${BLUE}[INFO]: Applying SusFS kernel patch (${SUSFS_PATCH})...${NC}"
+        if git -C "${KERNEL_ROOT}" apply --check "${SUSFS_PATCH}" 2>/dev/null; then
+            git -C "${KERNEL_ROOT}" apply "${SUSFS_PATCH}"
+        else
+            echo -e "${RED}[ERROR]: Failed to apply ${SUSFS_PATCH} cleanly!${NC}"
+            exit 1
+        fi
+    else
+        echo -e "${RED}[ERROR]: SusFS patch file not found at ${SUSFS_PATCH}!${NC}"
+        exit 1
+    fi
+
+    if [ ! -L "${KERNEL_ROOT}/drivers/kernelsu" ] || [ "$(readlink "${KERNEL_ROOT}/drivers/kernelsu")" != "../KernelSU/kernel" ]; then
+        echo -e "${BLUE}[INFO]: Linking drivers/kernelsu -> ../KernelSU/kernel...${NC}"
+        rm -rf "${KERNEL_ROOT}/drivers/kernelsu"
+        ln -sfn ../KernelSU/kernel "${KERNEL_ROOT}/drivers/kernelsu"
     fi
 
     if ! grep -q "kernelsu" "${KERNEL_ROOT}/drivers/Makefile"; then
@@ -380,15 +449,24 @@ if [ "${ENABLE_KSU}" -eq 1 ]; then
         echo -e "${BLUE}[INFO]: Sourcing drivers/kernelsu/Kconfig in drivers/Kconfig...${NC}"
         sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' "${KERNEL_ROOT}/drivers/Kconfig"
     fi
+
+    # Prevent -dirty suffix from CONFIG_LOCALVERSION_AUTO=y when patches are left in local tree
+    : > "${KERNEL_ROOT}/.scmversion"
 else
-    # Non-KSU build: ensure missing kernelsu does not cause Kconfig parse error
-    if [ ! -e "${KERNEL_ROOT}/drivers/kernelsu" ]; then
-        if grep -q "kernelsu" "${KERNEL_ROOT}/drivers/Makefile"; then
-            sed -i '/kernelsu/d' "${KERNEL_ROOT}/drivers/Makefile"
-        fi
-        if grep -q "drivers/kernelsu/Kconfig" "${KERNEL_ROOT}/drivers/Kconfig"; then
-            sed -i '/drivers\/kernelsu\/Kconfig/d' "${KERNEL_ROOT}/drivers/Kconfig"
-        fi
+    # Non-KSU build: unconditionally unwire KernelSU to prevent silent KSU leakage
+    if [ -L "${KERNEL_ROOT}/drivers/kernelsu" ] || [ -e "${KERNEL_ROOT}/drivers/kernelsu" ]; then
+        echo -e "${BLUE}[INFO]: Removing drivers/kernelsu wiring for non-KSU build...${NC}"
+        rm -rf "${KERNEL_ROOT}/drivers/kernelsu"
+    fi
+    if grep -q "kernelsu" "${KERNEL_ROOT}/drivers/Makefile"; then
+        sed -i '/kernelsu/d' "${KERNEL_ROOT}/drivers/Makefile"
+    fi
+    if grep -q "drivers/kernelsu/Kconfig" "${KERNEL_ROOT}/drivers/Kconfig"; then
+        sed -i '/drivers\/kernelsu\/Kconfig/d' "${KERNEL_ROOT}/drivers/Kconfig"
+    fi
+    # Keep .scmversion if local tree has uncommitted patches (e.g. SusFS), otherwise clean it
+    if [ -f "${KERNEL_ROOT}/.scmversion" ] && [ -z "$(git -C "${KERNEL_ROOT}" status -uno --porcelain 2>/dev/null)" ]; then
+        rm -f "${KERNEL_ROOT}/.scmversion"
     fi
 fi
 
@@ -463,15 +541,46 @@ for CURRENT_DEVICE in "${TARGET_DEVICES[@]}"; do
         git clone https://github.com/osm0sis/AnyKernel3.git "${TARGET_ZIP_DIR}"
     fi
 
-    # Step 1: Clean stale config data and load Defconfig
+    # Step 1: Update defconfig LOCALVERSION, clean stale config data, and load Defconfig
+    DEFCONFIG_PATH="${KERNEL_ROOT}/arch/arm64/configs/${DEFCONFIG}"
+    if [ -f "${DEFCONFIG_PATH}" ]; then
+        if [ "${ENABLE_KSU}" -eq 1 ]; then
+            if ! grep -qE '^CONFIG_LOCALVERSION=".*-ksu"$' "${DEFCONFIG_PATH}"; then
+                if grep -qE '^CONFIG_LOCALVERSION="[^"]*[Cc]yber[^"]*v[^"]*"$' "${DEFCONFIG_PATH}"; then
+                    sed -i -E 's/^(CONFIG_LOCALVERSION="[^"]*[Cc]yber[^"]*v[^"]*)(")$/\1-ksu\2/' "${DEFCONFIG_PATH}"
+                else
+                    sed -i -E 's/^(CONFIG_LOCALVERSION="[^"]*)(")$/\1-ksu\2/' "${DEFCONFIG_PATH}"
+                fi
+            fi
+        else
+            if grep -qE '^CONFIG_LOCALVERSION=".*-ksu"$' "${DEFCONFIG_PATH}"; then
+                sed -i -E 's/^(CONFIG_LOCALVERSION=".*)-ksu(")$/\1\2/' "${DEFCONFIG_PATH}"
+            fi
+        fi
+    fi
+
     echo -e "${BLUE}[INFO]: Loading ${DEFCONFIG} for ${DEVICE_NAME}...${NC}"
     rm -f "${OUT_DIR}/kernel/config_data"* "${OUT_DIR}/.config"*
     make "${BUILD_OPTIONS[@]}" "${DEFCONFIG}"
 
-    # Apply KernelSU configuration
+    # Apply KernelSU + SusFS configuration
     if [ "${ENABLE_KSU}" -eq 1 ]; then
-        echo -e "${BLUE}[INFO]: Enabling CONFIG_KSU in kernel configuration...${NC}"
-        "${KERNEL_ROOT}/scripts/config" --file "${OUT_DIR}/.config" --enable CONFIG_KSU
+        echo -e "${BLUE}[INFO]: Enabling KernelSU (CONFIG_KSU_TAMPER_SYSCALL_TABLE) + SusFS in kernel configuration...${NC}"
+        "${KERNEL_ROOT}/scripts/config" --file "${OUT_DIR}/.config" \
+            --enable CONFIG_KSU \
+            --enable CONFIG_KSU_TAMPER_SYSCALL_TABLE \
+            --disable CONFIG_KSU_HACK_ARM64_BRANCH_LINK \
+            --enable CONFIG_KSU_SUSFS \
+            --enable CONFIG_KSU_SUSFS_SUS_PATH \
+            --enable CONFIG_KSU_SUSFS_SUS_MOUNT \
+            --enable CONFIG_KSU_SUSFS_SUS_KSTAT \
+            --enable CONFIG_KSU_SUSFS_SPOOF_UNAME \
+            --enable CONFIG_KSU_SUSFS_ENABLE_LOG \
+            --enable CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS \
+            --enable CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+            --enable CONFIG_KSU_SUSFS_OPEN_REDIRECT \
+            --enable CONFIG_KSU_SUSFS_SUS_MAP \
+            --enable CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
         make "${BUILD_OPTIONS[@]}" olddefconfig
     fi
 

@@ -24,6 +24,15 @@ on:
         required: true
         default: false
         type: boolean
+      ksu:
+        description: 'KernelSU Build Mode'
+        required: true
+        default: 'No KernelSU'
+        type: choice
+        options:
+          - 'No KernelSU'
+          - 'KernelSU Only'
+          - 'Both'
       update_toolchain:
         description: 'Update Neutron-Clang toolchain via antman'
         required: false
@@ -31,9 +40,7 @@ on:
         type: boolean
   push:
     branches:
-      - 'v*'
-      - '*ksu'
-      - '*KSU'
+      - 'main'
     paths-ignore:
       - 'README.md'
       - '.github/**'
@@ -48,8 +55,9 @@ jobs:
     outputs:
       devices: ${{ steps.set-matrix.outputs.devices }}
       target_branch: ${{ steps.set-matrix.outputs.target_branch }}
+      ksu_modes: ${{ steps.set-matrix.outputs.ksu_modes }}
     steps:
-      - name: Determine Target Devices & Branch
+      - name: Determine Target Devices, Branch & KSU Mode
         id: set-matrix
         run: |
           INPUT_DEVICE="${{ github.event.inputs.device || inputs.device || '' }}"
@@ -78,6 +86,23 @@ jobs:
           fi
           echo "target_branch=${TARGET_BRANCH}" >> $GITHUB_OUTPUT
 
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo 'ksu_modes=["0"]' >> $GITHUB_OUTPUT
+          else
+            INPUT_KSU="${{ github.event.inputs.ksu || inputs.ksu || 'No KernelSU' }}"
+            case "${INPUT_KSU}" in
+              "KernelSU Only")
+                echo 'ksu_modes=["1"]' >> $GITHUB_OUTPUT
+                ;;
+              "Both")
+                echo 'ksu_modes=["0", "1"]' >> $GITHUB_OUTPUT
+                ;;
+              *)
+                echo 'ksu_modes=["0"]' >> $GITHUB_OUTPUT
+                ;;
+            esac
+          fi
+
   build:
     needs: setup-matrix
     runs-on: ubuntu-latest
@@ -85,6 +110,7 @@ jobs:
       fail-fast: false
       matrix:
         device: ${{ fromJson(needs.setup-matrix.outputs.devices) }}
+        enable_ksu: ${{ fromJson(needs.setup-matrix.outputs.ksu_modes) }}
     steps:
       - name: Maximize Build Space
         run: |
@@ -96,6 +122,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'push' && github.sha || (needs.setup-matrix.outputs.target_branch != '' && format('refs/heads/{0}', needs.setup-matrix.outputs.target_branch) || github.ref) }}
+          fetch-depth: 0
           submodules: recursive
 
       - name: Install Build Dependencies
@@ -119,34 +146,14 @@ jobs:
             toolchains-neutron-gcc14-
             toolchains-neutron-
 
-      - name: Cache Ccache (${{ matrix.device }})
+      - name: Cache Ccache (${{ matrix.device }}, ksu=${{ matrix.enable_ksu }})
         uses: actions/cache@v4
         with:
           path: ~/.ccache
-          key: ccache-${{ matrix.device }}-${{ needs.setup-matrix.outputs.target_branch }}-${{ github.sha }}
+          key: ccache-${{ matrix.device }}-${{ matrix.enable_ksu == '1' && 'ksu' || 'noksu' }}-${{ needs.setup-matrix.outputs.target_branch }}-${{ github.sha }}
           restore-keys: |
-            ccache-${{ matrix.device }}-${{ needs.setup-matrix.outputs.target_branch }}-
-            ccache-${{ matrix.device }}-
-
-      - name: Setup KernelSU (${{ matrix.device }})
-        run: |
-          TARGET_BRANCH="${{ needs.setup-matrix.outputs.target_branch }}"
-          if [[ "${TARGET_BRANCH,,}" == *ksu ]]; then
-            echo "Branch '${TARGET_BRANCH}' ends with 'ksu'. Cloning manipvlator/KernelSU..."
-            rm -rf KernelSU drivers/kernelsu
-            git clone --depth=1 https://github.com/manipvlator/KernelSU.git KernelSU
-            ln -sf ../KernelSU/kernel drivers/kernelsu
-            if ! grep -q "kernelsu" drivers/Makefile; then
-              echo -e "\nobj-\$(CONFIG_KSU) += kernelsu/" >> drivers/Makefile
-            fi
-            if ! grep -q "drivers/kernelsu/Kconfig" drivers/Kconfig; then
-              sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
-            fi
-            echo "ENABLE_KSU=1" >> $GITHUB_ENV
-          else
-            echo "Branch '${TARGET_BRANCH}' does not end with 'ksu'. Building clean Cybertron kernel."
-            echo "ENABLE_KSU=0" >> $GITHUB_ENV
-          fi
+            ccache-${{ matrix.device }}-${{ matrix.enable_ksu == '1' && 'ksu' || 'noksu' }}-${{ needs.setup-matrix.outputs.target_branch }}-
+            ccache-${{ matrix.device }}-${{ matrix.enable_ksu == '1' && 'ksu' || 'noksu' }}-
 
       - name: Setup AnyKernel3 (${{ matrix.device }})
         run: |
@@ -163,14 +170,19 @@ jobs:
           # Export ZIP_DIR for cyber.sh
           echo "ZIP_DIR=${AK_DIR}" >> $GITHUB_ENV
 
-      - name: Run Cybertron Build Script (${{ matrix.device }})
+      - name: Run Cybertron Build Script (${{ matrix.device }}, ksu=${{ matrix.enable_ksu }})
         env:
           TARGET_BRANCH: ${{ needs.setup-matrix.outputs.target_branch }}
-          ENABLE_KSU: ${{ env.ENABLE_KSU }}
+          ENABLE_KSU: ${{ matrix.enable_ksu }}
         run: |
           chmod +x cyber.sh
 
           BUILD_FLAGS=""
+          if [ "${{ matrix.enable_ksu }}" = "1" ]; then
+            BUILD_FLAGS="${BUILD_FLAGS} --ksu"
+          else
+            BUILD_FLAGS="${BUILD_FLAGS} --no-ksu"
+          fi
           if [ "${{ github.event.inputs.clean || inputs.clean }}" = "true" ]; then
             BUILD_FLAGS="${BUILD_FLAGS} --clean"
           fi
@@ -181,11 +193,11 @@ jobs:
           set -o pipefail
           ./cyber.sh "${{ matrix.device }}" ${BUILD_FLAGS} 2>&1 | tee build.log
 
-      - name: Upload Kernel Artifacts (${{ matrix.device }})
+      - name: Upload Kernel Artifacts (${{ matrix.device }}, ksu=${{ matrix.enable_ksu }})
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Cybertron-${{ needs.setup-matrix.outputs.target_branch }}-${{ matrix.device }}
+          name: Cybertron-${{ needs.setup-matrix.outputs.target_branch }}-${{ matrix.device }}-${{ matrix.enable_ksu == '1' && 'KSU' || 'Standard' }}
           path: |
             build/*.zip
             build/Image
@@ -194,14 +206,14 @@ jobs:
             build.log
           retention-days: 7
 
-      - name: Send Build & Zip to Telegram (${{ matrix.device }})
+      - name: Send Build & Zip to Telegram (${{ matrix.device }}, ksu=${{ matrix.enable_ksu }})
         if: always()
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DEVICE: ${{ matrix.device }}
           BRANCH: ${{ needs.setup-matrix.outputs.target_branch }}
-          ENABLE_KSU: ${{ env.ENABLE_KSU }}
+          ENABLE_KSU: ${{ matrix.enable_ksu }}
         run: |
           if [ -z "$BOT_TOKEN" ] || [ -z "$CHAT_ID" ]; then
             echo "Telegram secrets not set; skipping notification."
@@ -234,7 +246,7 @@ jobs:
               MD5=$(md5sum "${ZIP_FILE}" | cut -d' ' -f1)
               
               TITLE_LINE="✅ <b>Cybertron Kernel Build Succeeded!</b>"
-              if [ "${ENABLE_KSU}" = "1" ] || [[ "${BRANCH,,}" == *ksu ]]; then
+              if [ "${ENABLE_KSU}" = "1" ]; then
                 TITLE_LINE="✅ <b>Cybertron Kernel (KernelSU) Build Succeeded!</b>"
               fi
 
@@ -265,7 +277,7 @@ jobs:
             fi
           else
             FAIL_TITLE="❌ <b>Cybertron Kernel Build Failed!</b>"
-            if [ "${ENABLE_KSU}" = "1" ] || [[ "${BRANCH,,}" == *ksu ]]; then
+            if [ "${ENABLE_KSU}" = "1" ]; then
               FAIL_TITLE="❌ <b>Cybertron Kernel (KernelSU) Build Failed!</b>"
             fi
             FAIL_MSG="${FAIL_TITLE}${NL}${NL}"
