@@ -4713,7 +4713,7 @@ static unsigned int dvb_dvr_poll(struct file *file, poll_table *wait)
 	struct dmxdev *dmxdev = dvbdev->priv;
 	unsigned int mask = 0;
 
-	dprintk("%s\n", __func__);
+	pr_debug("%s\n", __func__);
 
 	if ((file->f_flags & O_ACCMODE) == O_RDONLY)
 		poll_wait(file, &dmxdev->dvr_buffer.queue, wait);
